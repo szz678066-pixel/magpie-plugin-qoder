@@ -1244,12 +1244,13 @@ function enterpriseRate(description) {
 // no price gives none (0). The same rule as magpie's built-in
 // (internal/qoder/models.go, ModelInfo.free).
 function rateOf(raw, enterprise) {
-  const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : 0)
+  const num = (v) => (typeof v === "number" && Number.isFinite(v) ? v : (typeof v === "string" && v.trim() !== "" && Number.isFinite(Number(v)) ? Number(v) : 0))
   const p = raw.promotion ?? raw.prommotion
   const before = p?.before_promotion_price_factor ?? p?.beforePromotionPriceFactor
   const discount = num(p?.discount_factor) || num(p?.discountFactor)
   const discounted = p?.active === true && typeof before === "number" && before > 0
-  let price = raw.price_factor ?? raw.priceFactor
+  let price = raw.price_factor ?? raw.priceFactor ?? raw.rate
+  if (typeof price === "string" && price.trim() !== "") price = Number(price)
   if (enterprise && price == null) {
     // A live discount can be newer than the description's reference rate.
     price = discounted && discount > 0 && discount < 1 ? before * discount : enterpriseRate(raw.description)
@@ -1426,6 +1427,8 @@ function configModel(m) {
   const images = !!m.images
   return {
     name: m.name,
+    ...(m.rate !== undefined ? { rate: m.rate } : {}),
+    ...(m.rateWas ? { rateWas: m.rateWas } : {}),
     limit: { context: m.context ?? 0, output: 0 },
     // Said either way, image or no image. A kind left out is not "text only"
     // to magpie: it is "the vendor didn't say", and magpie then falls back to
@@ -3737,7 +3740,7 @@ function freePlan(env) {
 // site's own page saying so (site.freeCredits: who still gets them, and
 // where).
 const freeNoCredits = (site) =>
-  `${site.name} check-in: this account is on ${site.name}'s free plan, and since 2026-11-19 ${site.name} gives the daily credits only to ${site.freeCredits.who}, not to free accounts (${site.freeCredits.page}); installing ${site.name} won't change that`
+  `${site.name} 当前为免费版：自 2026-11-19 起每日积分仅面向 ${site.freeCredits.who} 发放，免费版不参与每日签到积分活动（详见 ${site.freeCredits.page}）`
 
 // The cmd.exe escaping is adapted from node-cross-spawn (MIT), as
 // packages/agy-cli/platform.mjs does it: cmd.exe's metacharacters escaped
@@ -4082,7 +4085,7 @@ function spentOf(env) {
     used += t > 0 ? Math.min(Math.max(n, 0), t) : 0
   }
   if (!pools || used < total) return ""
-  return `${gfmt(used)} / ${gfmt(total)} credits`
+  return `已用 ${gfmt(used)} / 共 ${gfmt(total)} 积分`
 }
 
 // parseUsage is the plan and each pool of credits the envelope tells. When
@@ -4093,18 +4096,21 @@ function parseUsage(env, enterpriseQuota) {
   const enterprise = env.displayMode === "enterprise"
   const u = enterprise ? enterpriseQuota : env.qoderUsage
   if (!u || typeof u !== "object" || Array.isArray(u) || (!enterprise && env.displayMode !== "qoder"))
-    return enterprise ? { plan: "Enterprise" } : { error: "Qoder: missing quota data" }
+    return enterprise ? { plan: "企业版" } : { error: "Qoder: missing quota data" }
   const field = (a, b) => (u[a] !== undefined ? u[a] : u[b])
   const out = { windows: [] }
   const plan = field("userType", "user_type")
-  if (enterprise) out.plan = "Enterprise"
+  if (enterprise) out.plan = "企业版"
+  else if (plan === "personal_standard" || plan === "free") out.plan = "免费版"
   else if (typeof plan === "string") {
-    out.plan = plan === "personal_standard" ? "Free" : plan
+    const pm = { personal_professional: "专业版", personal_professional_trial: "专业版试用", pro: "专业版", teams: "团队版", enterprise: "企业版" }
+    out.plan = pm[plan] || (plan === "Free" ? "免费版" : plan)
   }
   const until = when(field("expiresAt", "expires_at"))
   if (until) out.until = until
   const num = (v) => v === undefined || v === null || typeof v === "number"
   const str = (v) => v === undefined || v === null || typeof v === "string"
+  const poolLabels = { Credits: "基础积分", "Add-on credits": "附加积分", "Shared credits": "共享积分" }
   const add = (b, name) => {
     if (b === null || typeof b !== "object" || Array.isArray(b)) return
     if (![b.total, b.cap, b.used, b.remaining].every(num) || !str(b.name) || !str(b.unit)) return
@@ -4112,71 +4118,54 @@ function parseUsage(env, enterpriseQuota) {
     if (total == null || total <= 0 || (b.used == null && b.remaining == null)) return
     const used = b.used != null ? b.used : total - b.remaining
     if (used < 0) return
-    const unit = b.unit || "credits"
-    // the count too, so magpie says "183 / 2,000 credits left" as Qoder's
-    // own panel does, not a bare share (jzing.draw on Discord); the plan's
-    // credits refresh when the plan says, as the panel's "refreshes on" does
-    const w = { name: b.name || name, used: Math.min(100, (100 * used) / total), display: `${gfmt(used)} / ${gfmt(total)} ${unit}`, amount: used, limit: total, unit }
+    const label = poolLabels[name] || b.name || name
+    const left = Math.max(0, total - used)
+    const w = { name: label, used: Math.min(100, (100 * used) / total), display: `已用 ${gfmt(used)} / 共 ${gfmt(total)} 积分（剩余 ${gfmt(left)} 积分）`, amount: used, limit: total, unit: "积分" }
     if (name === "Credits" && until) w.resetsAt = until
-    // The daily check-in's credits (100 a day, each lasting 30 days) are
-    // added to the account's add-on credits, the 资源包 pool (Qoder CN's
-    // campaign page: 计入 Add-on Credits). What is left there was given for
-    // nothing, so a group spending free quota first spends this account
-    // first, whatever its plan (Jiabubu on Discord). Qoder answers one
-    // add-on pool with no split, so add-on credits bought in a pack count
-    // too: there is nothing to tell them apart by.
     if (name === "Add-on credits" && used < total) w.free = true
     out.windows.push(w)
-    if (SPENT_IN_TURN.has(name)) turn.push({ w, used: Math.min(used, total), total, unit })
+    if (SPENT_IN_TURN.has(name)) turn.push({ w, used: Math.min(used, total), total })
   }
   const turn = []
   add(field("userQuota", "user_quota"), "Credits")
   add(field("addOnQuota", "add_on_quota"), "Add-on credits")
   add(field("orgResourcePackage", "org_resource_package"), "Shared credits")
-  // one count only when every pool counts in the same unit
-  if (turn.length > 1 && turn.every((p) => p.unit === turn[0].unit)) {
+  if (turn.length > 1) {
     const used = turn.reduce((a, p) => a + p.used, 0)
     const total = turn.reduce((a, p) => a + p.total, 0)
     for (const p of turn) p.w.aside = true
-    const sum = { name: "Total credits", used: Math.min(100, (100 * used) / total), display: `${gfmt(used)} / ${gfmt(total)} ${turn[0].unit}`, amount: used, limit: total, unit: turn[0].unit }
-    // the plan's credits renew when the plan says, and what is left of them
-    // is lost then: routing reads no window set aside, so the whole renews
-    // with the plan's, as WorkBuddy's does (a Teams account renewing
-    // tomorrow was ranked as one that never renews, behind an account
-    // renewing in 18 days: @tnt12231 on X)
+    const sum = { name: "积分合计", used: Math.min(100, (100 * used) / total), display: `已用 ${gfmt(used)} / 共 ${gfmt(total)} 积分（剩余 ${gfmt(Math.max(0, total - used))} 积分）`, amount: used, limit: total, unit: "积分" }
     if (until && turn.some((p) => p.w.resetsAt)) sum.resetsAt = until
     out.windows.unshift(sum)
   }
-  // A free account (personal_standard) with no add-on credits has a plan of
-  // 0 and nothing else: Qoder's client shows that pool as 0/0 and counts the
-  // account as out of credits. Without a window of its own magpie showed no
-  // credits at all (Ariel on Discord), so it reads as none left.
   if (!enterprise && out.windows.length === 0) {
     const zero = (b) => b !== null && typeof b === "object" && !Array.isArray(b) && (b.total ?? b.cap) === 0
     const pools = [field("userQuota", "user_quota"), field("addOnQuota", "add_on_quota"), field("orgResourcePackage", "org_resource_package")]
-    if (pools.some(zero)) out.windows.push({ name: "Credits", used: 100, display: "0 credits left" })
+    if (pools.some(zero)) {
+      out.windows.push({ name: "基础积分", used: 100, display: "剩余 0 积分（今日额度已用完）", amount: 0, limit: 0, unit: "积分" })
+      out.balance = "剩余 0 积分"
+    }
   }
-  // Enterprise seats can have a placeholder userQuota of 0 even when they
-  // have shared credits. Only a real pool or an explicit refusal says spent.
+  const nonAside = out.windows.filter((w) => !w.aside)
+  const leftSum = nonAside.reduce((s, w) => s + Math.max(0, (w.limit ?? 0) - (w.amount ?? 0)), 0)
+  if (out.balance === undefined && out.windows.length > 0) {
+    const labelLeft = nonAside.length === 1 ? "剩余" : "合计剩余"
+    out.balance = `${labelLeft} ${gfmt(Math.round(leftSum * 100) / 100)} 积分`
+  }
   if (enterprise && field("isQuotaExceeded", "is_quota_exceeded") === true && !out.windows.some((w) => !w.aside && w.used === 100))
-    out.windows.push({ name: "Usage limit", used: 100, display: "Quota exceeded" })
-  // A dedicated package is named and dated as Qoder's own panel does it
-  // (Qoder 0.4.3's buildUsageItemGroups): its displayLabels title, else its
-  // name, which is an internal id such as act-20261203-307 (#2058), and
-  // "Expires on" its expiresAt. Each is spent first on one model or agent
-  // only (SOTA's on Sonus, QBot's on QBot), so it is set aside: one used up
-  // stops nothing else, and what is left in it lapses on its own day.
+    out.windows.push({ name: "企业额度", used: 100, display: "额度已用尽" })
   const dedicated = field("dedicatedResourcePackages", "dedicated_resource_packages")
   for (const b of Array.isArray(dedicated) ? dedicated : []) {
     const n = out.windows.length
     add(b, "Dedicated credits")
     const w = out.windows[n]
     if (!w) continue
-    // two packages under one title stay two windows, each its own
-    const name = packageTitle(b) || w.name
+    const baseTitle = packageTitle(b)
+    w.name = baseTitle && /[\u4e00-\u9fff]/.test(baseTitle) ? baseTitle : `专属额度包 ${n}`
+    const curName = w.name
     let k = 1
-    while (out.windows.some((o, i) => i !== n && o.name === (k === 1 ? name : `${name} ${k}`))) k++
-    w.name = k === 1 ? name : `${name} ${k}`
+    while (out.windows.some((o, i) => i !== n && o.name === (k === 1 ? curName : `${curName} ${k}`))) k++
+    w.name = k === 1 ? curName : `${curName} ${k}`
     w.aside = true
     const lapses = when(b.expiresAt ?? b.expires_at)
     const left = w.limit - Math.min(w.amount, w.limit)
@@ -4185,7 +4174,13 @@ function parseUsage(env, enterpriseQuota) {
       w.runsOut = left
     }
   }
-  return enterprise && !out.windows.length ? { plan: "Enterprise" } : out
+  if (enterprise && !out.windows.length) return { plan: "企业版" }
+  if (!enterprise && out.plan === "免费版") {
+    const note = "Qoder 免费版自 2026-11-19 起每日积分规则已调整：每日签到积分仅面向试用、付费个人版及会员卡用户发放，免费版不再发放每日赠送积分"
+    out.windows.push({ name: "规则说明", used: null, display: note, aside: true })
+    out.renew = "off"
+  }
+  return out
 }
 
 // packageTitle is a dedicated package's title as its displayLabels give it
@@ -4219,6 +4214,12 @@ const QWENWORK_MODELS = [
   { id: "pro", name: "高级" },
   { id: "qwen3.8-max-preview", name: "Qwen3.8-Max" },
 ]
+// Verified price_factor from gateway.qwenwork.cn /algo/api/v2/model/list (qwork scene).
+// Note: QwenWork draws from plan credits; price_factor is the per-model rate Qoder's client shows.
+QWENWORK_MODELS[0].rate = 0.1
+QWENWORK_MODELS[1].rate = 1
+QWENWORK_MODELS[2].rate = 1.8
+
 const QWORK_FALLBACK_LISTING = {
   // is_vl / is_reasoning / max_input_tokens are copied from the public
   // cloud's list, not checked against a flagship's own models
@@ -4276,10 +4277,11 @@ const POOLS = [["daily_credits", "daily"], ["monthly_credits", "monthly"], ["lon
 const walletPools = (w) => {
   const d = unwrap(w)
   const out = []
+  const labels = { daily: "每日积分", monthly: "月度积分", "long-term": "长期积分" }
   for (const [key, name] of POOLS) {
     const p = d[key]
     const b = p && typeof p === "object" ? finite(p.total_balance ?? p.totalBalance) : undefined
-    if (b !== undefined && b > 0) out.push(`${name} ${num(b)}`)
+    if (b !== undefined) out.push(`${labels[name] || name} ${num(b)}`)
   }
   return out
 }
@@ -4312,7 +4314,10 @@ const parseAccountContext = (ctx, wallets) => {
   const data = unwrap(ctx)
   const q = data.quota && typeof data.quota === "object" && !Array.isArray(data.quota) ? data.quota : null
   const out = {}
-  if (data.plan?.name) out.plan = String(data.plan.name)
+  if (data.plan?.name) {
+    const raw = String(data.plan.name)
+    out.plan = /free/i.test(raw) && !/[\u4e00-\u9fff]/.test(raw) ? "个人免费版" : raw
+  }
   const refresh = data.plan?.next_refresh_date ?? data.plan?.next_due_date
   if (refresh) out.until = new Date(refresh).toISOString()
   if (q) {
@@ -4320,28 +4325,23 @@ const parseAccountContext = (ctx, wallets) => {
     const remaining = finite(q.remaining)
     const used = finite(q.used) ?? (total !== undefined && remaining !== undefined ? total - remaining : undefined)
     if (total !== undefined && total > 0 && used !== undefined && used >= 0) {
-      out.windows = [{ name: "Credits", used: Math.min(100, (100 * used) / total), display: `${num(used)} / ${num(total)} credits` }]
+      out.windows = [{ name: "套餐额度", used: Math.min(100, (100 * used) / total), display: `已用 ${num(used)} / 共 ${num(total)} 积分（剩余 ${num(Math.max(0, total - used))} 积分）`, unit: "积分", amount: used, limit: total }]
     }
     if (remaining !== undefined) {
       const pools = wallets ? walletPools(wallets) : []
-      out.balance = `${num(remaining)} credits${pools.length ? ` (${pools.join(" · ")})` : ""}`
-      // nothing left stops the account: say so as a spent window, since
-      // there is no total to show a share of
+      out.balance = `剩余 ${num(remaining)} 积分${pools.length ? `（${pools.join(" · ")}）` : ""}`
       const exceeded = q.exceeded === true || q.is_quota_exceeded === true || q.isQuotaExceeded === true || remaining <= 0
-      if (!out.windows && exceeded) out.windows = [{ name: "Credits", used: 100, display: "no credits left" }]
-      // what is left with no total is a wallet's balance, with no share
-      // made up (magpie's balance window), and the batch that ends first
-      // on it: when, and how much of what is left goes then (plugins#1784)
+      if (!out.windows && exceeded) out.windows = [{ name: "套餐额度", used: 100, display: `剩余 ${num(Math.max(0, remaining))} 积分`, unit: "积分" }]
       if (!out.windows) {
         const next = wallets ? nextLapse(wallets, Date.now()) : null
         out.windows = [{
-          name: "Credits", balance: remaining, unit: "credits", display: `${num(remaining)} credits`,
+          name: "套餐额度", balance: remaining, unit: "积分", display: `剩余 ${num(remaining)} 积分`,
           ...(next ? { runsOutAt: new Date(next.at).toISOString(), runsOut: Math.min(remaining, next.left) } : {}),
         }]
       }
     }
   }
-  if (!out.windows && out.balance === undefined) out.error = "QwenWork: the account reports no credits"
+  if (!out.windows && out.balance === undefined) out.error = "QwenWork：账户未返回积分额度"
   return out
 }
 
@@ -4924,6 +4924,20 @@ const makePlugin = (site) => async (input) => {
     if (personal.length < entries.length) organizations.add(listingKey(cred))
     // QwenWork's qwork scene carries its whole catalog, disabled too.
     const l = entries.filter((m) => s.listAllModels || m.enable).map((m) => modelInfo(m, s))
+    // Keep the full upstream catalog (with price_factor even on models the plan
+    // has off / exhausted) so model pickers can still read real price factors.
+    const allCatalog = []
+    const seenCatalog = new Set()
+    for (const list of Object.values(listing || {})) {
+      if (!Array.isArray(list)) continue
+      for (const raw of list) {
+        if (!raw?.key || ["", "auto", "default"].includes(String(raw.key).trim()) || seenCatalog.has(raw.key)) continue
+        seenCatalog.add(raw.key)
+        allCatalog.push(modelInfo(raw, s))
+      }
+    }
+    l.allCatalog = allCatalog
+    l.entriesRaw = entries
     // A missing personal key (e.g. a saved pick from the bundled list)
     // is normal for an Enterprise seat. Renew only for subscription
     // models explicitly listed off on a mixed account.
@@ -6173,11 +6187,33 @@ const makePlugin = (site) => async (input) => {
           if (!ms) return provider.models
           fellBack = true
         }
-        if (!ms.length && !emptyIsOwn(cred)) return provider.models
         const s = siteOf(site, cred)
+        if (!ms.length && !emptyIsOwn(cred)) {
+          // Upstream returned a catalog but every model is enable:false (e.g. Qoder CN
+          // free plan after 2026-11-19). Still show the account's real upstream models
+          // with their real price_factor / promotion rates rather than static defaults.
+          const full = Array.isArray(ms.allCatalog) && ms.allCatalog.length ? ms.allCatalog : []
+          if (full.length) {
+            const out = Object.fromEntries(
+              full.map((m) => [m.key, runtimeModel(s, { id: m.key, name: m.name, context: m.context, images: m.images, efforts: m.thinks ? m.efforts : [], free: m.free, rate: m.rate, rateWas: m.rateWas })]),
+            )
+            return out
+          }
+          return provider.models
+        }
         const out = Object.fromEntries(
           ms.map((m) => [m.key, runtimeModel(s, { id: m.key, name: m.name, context: m.context, images: m.images, efforts: m.thinks ? m.efforts : [], free: m.free, rate: m.rate, rateWas: m.rateWas })]),
         )
+        // Also surface upstream catalog models explicitly selected by the user even if enable:false
+        // (so their saved picks keep a live rate instead of a static 0).
+        for (const m of ms.allCatalog || []) {
+          if (out[m.key]) continue
+          const sel = provider?.models?.[m.key]
+          if (sel && !sel.disabled) {
+            out[m.key] = runtimeModel(s, { id: m.key, name: m.name, context: m.context, images: m.images, efforts: m.thinks ? m.efforts : [], free: m.free, rate: m.rate, rateWas: m.rateWas })
+          }
+        }
+
         if (fellBack) out[Symbol.for("magpie.fellBack")] = true
         return out
       },
