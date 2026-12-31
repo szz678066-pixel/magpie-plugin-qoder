@@ -2362,7 +2362,9 @@ function failure(status, text) {
     const raw = String(text ?? "").trim()
     const seen = `Qoder replied HTTP ${status}${code ? `, code ${code}` : ""}`
     const body = raw && raw !== msg ? `: ${raw.slice(0, 400)}` : ""
-    return { status: 429, message: `usage limit reached: ${msg} (${seen}${body})` }
+    // A bare 429 with no vendor quota code (rate limit / credits used up) gets a
+    // bounded cooldown so magpie does not hammer it on the default short retry.
+    return { status: 429, message: `usage limit reached: ${msg} (${seen}${body})`, ...(status === 429 ? { retryAfter: 3600 } : {}) }
   }
   return { status, message: msg }
 }
@@ -4022,8 +4024,20 @@ const nextBj10 = (now = Date.now()) => {
   let next = (Math.floor(bj / day) + (bj % day >= 10 * 3600_000 ? 1 : 0)) * day + 10 * 3600_000
   return next - zone
 }
-const withNextDay = (o) => ({ ...o, until: o?.until ?? new Date(nextBj10()).toISOString() })
+// nextBj0020 is the next 00:20 Beijing (UTC+8) after now: Qoder's campaigns
+// open at 10:00 while free-account ineligible / settled answers belong to the
+// Beijing calendar day, so day-scoped answers never re-ask every 30 minutes.
+const nextBj0020 = (now = Date.now()) => {
+  const zone = 8 * 3600_000
+  const day = 24 * 3600_000
+  const bj = new Date(now + zone)
+  let ms = Date.UTC(bj.getUTCFullYear(), bj.getUTCMonth(), bj.getUTCDate(), 16, 20, 0) // 00:20 BJT = 16:20 UTC prev day
+  if (ms <= now) ms += day
+  return ms
+}
+const withNextDay = (o) => ({ ...o, until: o?.until ?? new Date(nextBj0020()).toISOString() })
 const clipMsg = (s) => String(s ?? "").replace(/\s+/g, " ").trim().slice(0, 300)
+const businessDayBeijing = (now = Date.now()) => new Date(now + 8 * 3600_000).toISOString().slice(0, 10)
 
 // when is a time Qoder gives: an RFC 3339 string, else seconds or
 // milliseconds, as a number or its text.
@@ -4455,6 +4469,7 @@ const SITES = {
     ...qwenworkCommon({ clientId: "e883ade2-e6e3-4d6d-adf7-f92ceff5fdcb", redirect: "qwenwork-cn://" }),
     id: "qwenwork",
     name: "QwenWork",
+    checkin: "wallets",
     // the public cloud's personal accounts have wallets; the client asks
     // for them beside the account-context, and not for an enterprise one
     walletsPath: "/api/v1/adapter/user/wallets",
@@ -5159,53 +5174,67 @@ const makePlugin = (site) => async (input) => {
       }
       const listUrl = base.replace(/\/$/, "") + (site.id === "qoder" ? "?clientType=10&forceRefresh=true" : "?clientType=10")
       const listRes = await call(listUrl, "GET")
+      const retryAfterOf = (res) => {
+        const h = res?.headers?.get?.("retry-after") || ""
+        if (!h) return 0
+        const n = Number(h)
+        if (Number.isFinite(n) && n >= 0) return n * 1000
+        const t = Date.parse(h)
+        return Number.isFinite(t) ? Math.max(0, t - Date.now()) : 0
+      }
       let list = {}
       let listRaw = ""
       try {
         listRaw = await listRes.text()
         list = JSON.parse(listRaw) ?? {}
       } catch {
-        return { outcome: "failed", message: `campaigns: unreadable reply ${listRaw.trim().slice(0, 120) || "(empty)"}` }
+        return withNextDay({ outcome: "failed", message: `campaigns: unreadable reply ${listRaw.trim().slice(0, 120) || "(empty)"}`, signIn: "kept" })
       }
-      if (listRes.status !== 200) return { outcome: "failed", message: `campaigns: HTTP ${listRes.status}`, ...askAgain(nextBj10()) }
+      if (listRes.status === 429) {
+        // Rate limited reading campaigns: hold strictly until max(Retry-After, 1h) (failed + until is honored by heldUntil).
+        const until = new Date(Date.now() + Math.max(3600_000, retryAfterOf(listRes))).toISOString()
+        return { outcome: "failed", message: `campaigns: HTTP 429 (rate limited); backoff until ${until}`, until, signIn: "kept" }
+      }
+      if (listRes.status !== 200) return withNextDay({ outcome: "failed", message: `campaigns: HTTP ${listRes.status}`, signIn: "kept", ...askAgain(nextBj10()) })
       const now = Date.now()
       const active = (c) => (at(c.startAt) ?? -Infinity) <= now && now < (at(c.endAt) ?? Infinity)
-      const campaigns = (Array.isArray(list.campaigns) ? list.campaigns : Array.isArray(list.data?.campaigns) ? list.data.campaigns : []).filter((x) => x?.actionType === "CLAIM_BENEFIT")
-      const claimable = campaigns.filter((x) => x.claimStatus === "CLAIMABLE")
-      if (!claimable.length) {
-        const done = campaigns.find((x) => x.claimStatus === "CLAIMED" && active(x))
-        if (done) {
-          const amount = Number(done.benefit?.amount)
-          return { outcome: "done", ...(Number.isFinite(amount) && amount > 0 ? { credit: amount } : {}), message: "Today's daily credits already claimed", ...askAgain(nextOpens(done)) }
-        }
-        if (campaigns.length) {
-          const next = Math.min(...campaigns.flatMap((c) => [at(c.startAt), nextOpens(c)].filter((t) => typeof t === "number")).filter((t) => t > now), nextBj10() + OPEN_ROOM_MS)
-          const notYet = { outcome: "failed", message: "campaigns: today's credits aren't offered yet", ...askAgain(Number.isFinite(next) && next > now ? next - OPEN_ROOM_MS : undefined) }
-          if (campaigns.some((c) => at(c.startAt) > now)) return notYet
-          return (await onFreePlan(getAuth, cred)) ? { outcome: "ineligible", message: freeNoCredits(site), ...askAgain(nextBj10()) } : notYet
-        }
-        if (unread instanceof RuntimeMissing) return withNextDay(await unclaimed(getAuth, cred, "ineligible", unread.message))
-        if (unread) return withNextDay(await unclaimed(getAuth, cred, "failed", unread.message))
-        return withNextDay(await unclaimed(getAuth, cred, "inactive", noCampaign(site.name)))
-      }
-      // Claim every CLAIMABLE campaign with a safe gap (>=1.2s by default).
-      const gapMs = Math.max(0, Number(process.env.QODER_CLAIM_GAP_MS) || 1200)
+      const allCampaigns = (Array.isArray(list.campaigns) ? list.campaigns : Array.isArray(list.data?.campaigns) ? list.data.campaigns : []).filter(Boolean)
+      const campaigns = allCampaigns.filter((x) => x.actionType === "CLAIM_BENEFIT" || !x.actionType || /daily|credit|福利|签到|积分|礼包/i.test(String(x.name || x.title || x.campaignId || "")))
+      const claimable = allCampaigns.filter((x) => x.claimStatus === "CLAIMABLE" && x.campaignId)
+
+      // Per-campaign independent attempts: never early-return just because the
+      // daily check-in campaign is ineligible for free plans — newcomer gifts,
+      // task-center rewards and campaign packs can still be CLAIMABLE.
       const notes = []
       let claimedCount = 0
       let totalCredit = 0
+      let dailyCredit = 0
       let samePerson = false
-      let blocked = false
       let hardFailed = false
+      let rateLimited = false
+      let blocked = false
       let lastClaimAt = 0
+      let rateUntilMs = 0
       let firstUntil
+      const gapMs = Math.max(0, Number(process.env.QODER_CLAIM_GAP_MS) || 1200)
+
       for (const c of claimable) {
-        if (blocked) break
+        if (blocked || rateLimited) break
         if (lastClaimAt) {
           const wait = gapMs - (Date.now() - lastClaimAt)
           if (wait > 0) await sleep(wait)
         }
-        const claimUrl = base.replace(/\/$/, "") + "/" + encodeURIComponent(c.campaignId) + "/claim"
-        const claimRes = await call(claimUrl, "POST", "{}")
+        const cid = String(c.campaignId || "daily")
+        const claimUrl = base.replace(/\/$/, "") + "/" + encodeURIComponent(cid) + "/claim"
+        let claimRes
+        try {
+          claimRes = await call(claimUrl, "POST", "{}")
+        } catch (e) {
+          hardFailed = true
+          notes.push(`${cid}: ${String(e?.message || e).slice(0, 60)}`)
+          lastClaimAt = Date.now()
+          continue
+        }
         lastClaimAt = Date.now()
         let claim = {}
         let claimRaw = ""
@@ -5213,8 +5242,14 @@ const makePlugin = (site) => async (input) => {
           claimRaw = await claimRes.text()
           claim = JSON.parse(claimRaw) ?? {}
         } catch {
+          if (claimRes.status === 429) {
+            rateLimited = true
+            rateUntilMs = Date.now() + Math.max(3600_000, retryAfterOf(claimRes))
+            notes.push(`${cid}: HTTP 429 rate limited`)
+            break
+          }
           hardFailed = true
-          notes.push(`${c.campaignId}: unreadable reply`)
+          notes.push(`${cid}: unreadable reply`)
           continue
         }
         const payload = claim?.data && typeof claim.data === "object" ? { ...claim, ...claim.data } : claim
@@ -5223,82 +5258,306 @@ const makePlugin = (site) => async (input) => {
         const codeOk = bizCode === undefined || bizCode === null || Number(bizCode) === 0
         const msgText = `${claim.message || ""} ${payload.msg || ""} ${payload.error || ""} ${said} ${typeof bizCode === "string" ? bizCode : ""}`
         const amountOf = (dflt) => {
-          const n = Number(payload.benefit?.amount ?? claim.benefit?.amount ?? dflt)
+          const n = Number(payload.benefit?.amount ?? payload.credit ?? payload.amount ?? claim.benefit?.amount ?? dflt)
           return Number.isFinite(n) && n > 0 ? n : 0
         }
-        const hasOwnCampaign = c.campaignId || "daily"
 
-        if ((claimRes.status === 200 || claimRes.status === 409) && codeOk && !claim.error && said === "CLAIMED") {
+        if (claimRes.status === 429 || /too many|rate.?limit|限流|频繁/i.test(msgText)) {
+          rateLimited = true
+          rateUntilMs = Date.now() + Math.max(3600_000, retryAfterOf(claimRes))
+          notes.push(`${cid}: HTTP ${claimRes.status} rate limited`)
+          break
+        }
+        if ((claimRes.status === 200 || claimRes.status === 409) && codeOk && !claim.error && (said === "CLAIMED" || (claimRes.status === 200 && payload.success === true && /success|ok|success|领取成功/i.test(msgText)))) {
           claimedCount++
-          totalCredit += amountOf(c.benefit?.amount)
+          const got = amountOf(c.benefit?.amount)
+          totalCredit += got
+          const isDaily = /daily|check.?in|每日|签到/i.test(`${cid} ${c.name || c.title || ""}`)
+          if (isDaily) dailyCredit += got
           if (!firstUntil) firstUntil = askAgain(nextOpens(c)).until
-          notes.push(`${hasOwnCampaign}: +${amountOf(c.benefit?.amount) || "?"} credits`)
+          notes.push(`${cid}: +${got || "?"} credits`)
           continue
         }
         if (/SAME_PERSON_ALREADY_CLAIMED|already[_\s-]*claimed|已领取|已签到/i.test(msgText) || claim?.status === "CLAIMED" || said === "CLAIMED") {
           samePerson = true
-          notes.push(`${hasOwnCampaign}: same-person already claimed`)
+          notes.push(`${cid}: already claimed`)
           continue
         }
-        if (claimRes.status === 200 && /CAMPAIGN_NOT_ACTIVE|NOT_STARTED|NOT_ACTIVE|EXPIRED|CAMPAIGN_ENDED|REDEMPTION_CODE_OUT_OF_STOCK/i.test(msgText)) {
-          notes.push(`${hasOwnCampaign}: not active/out of stock`)
+        if (/CAMPAIGN_NOT_ACTIVE|NOT_STARTED|NOT_ACTIVE|EXPIRED|CAMPAIGN_ENDED|REDEMPTION_CODE_OUT_OF_STOCK|INELIGIBLE|NOT_ELIGIBLE|FREE_PLAN/i.test(msgText) || (claimRes.status === 400 && !/risk|block/i.test(msgText))) {
+          notes.push(`${cid}: not eligible/not active`)
           continue
         }
-        if (/BLOCKED|RISK_BLOCKED|RISK_CONTROL|risk[_\s-]*block/i.test(msgText) || claimRes.status === 403 && /risk/i.test(msgText)) {
+        if (/BLOCKED|RISK_BLOCKED|RISK_CONTROL|risk[_\s-]*block/i.test(msgText) || (claimRes.status === 403 && /risk/i.test(msgText))) {
           blocked = true
-          notes.push(`${hasOwnCampaign}: risk blocked`)
+          notes.push(`${cid}: risk blocked`)
           break
         }
         hardFailed = true
-        notes.push(`${hasOwnCampaign}: ${claimRes.status !== 200 ? `HTTP ${claimRes.status}` : (said || `code ${bizCode}` || "rejected")}`)
+        notes.push(`${cid}: ${claimRes.status !== 200 ? `HTTP ${claimRes.status}` : (said || `code ${bizCode}` || "rejected")}`)
       }
 
-      if (blocked) {
-        return {
-          outcome: claimedCount > 0 ? "claimed" : "ineligible",
-          ...(claimedCount > 0 && totalCredit > 0 ? { credit: totalCredit } : {}),
-          message: clipMsg(`Qoder check-in: ${notes.join("; ")}; paused for risk control, retry after 10:00 Beijing`),
-          until: new Date(nextBj10()).toISOString(),
-        }
-      }
       if (claimedCount > 0) {
-        return {
+        return withNextDay({
           outcome: "claimed",
           ...(totalCredit > 0 ? { credit: totalCredit } : {}),
-          message: clipMsg(`Claimed ${claimedCount} campaign(s): ${notes.join("; ")}`),
-          ...(firstUntil ? { until: firstUntil } : askAgain(nextBj10())),
+          message: clipMsg(`已领取 ${claimedCount} 个活动奖励${totalCredit > 0 ? `（+${totalCredit} credits）` : ""}：${notes.join("; ")}`),
+          signIn: "kept",
+          ...(firstUntil ? { until: firstUntil } : {}),
+          ...(rateLimited ? { until: new Date(rateUntilMs).toISOString() } : {}),
+        })
+      }
+      if (rateLimited) {
+        return {
+          outcome: "failed",
+          message: clipMsg(`Qoder campaigns 触发限流（429），冷却后再试：${notes.join("; ")}`),
+          until: new Date(rateUntilMs || Date.now() + 3600_000).toISOString(),
+          signIn: "kept",
         }
       }
-      if (samePerson && !hardFailed) {
+      if (blocked) {
+        return withNextDay({
+          outcome: "ineligible",
+          message: clipMsg(`Qoder check-in: ${notes.join("; ")}; 风控拦截，明日再试`),
+          signIn: "kept",
+        })
+      }
+
+      // Nothing was claimed this run: check whether a campaign is already CLAIMED today
+      // (active campaigns only, so yesterday's ended campaign is never misread as today's).
+      const doneList = campaigns.filter((x) => x.claimStatus === "CLAIMED" && active(x))
+      if (doneList.length || (samePerson && !hardFailed)) {
+        const dc = doneList.find((x) => /daily|check.?in|每日|签到/i.test(`${x.campaignId} ${x.name || x.title || ""}`)) || doneList[0]
+        const amount = Number(dc?.benefit?.amount)
+        const detail = doneList.map((d) => `${d.campaignId || "campaign"}${Number(d.benefit?.amount) > 0 ? `（${Number(d.benefit.amount)} credits）` : ""}`).join("、")
+        const nextT = dc ? nextOpens(dc) : undefined
         return {
           outcome: "done",
-          message: clipMsg(`Qoder check-in: daily credits already claimed for this person/device (${notes.join("; ")})`),
-          until: new Date(nextBj10()).toISOString(),
+          ...(Number.isFinite(amount) && amount > 0 ? { credit: amount } : {}),
+          message: clipMsg(`今日已有可领取活动入账（${detail || "活动奖励已领取"}）${notes.length ? `；其他活动：${notes.join("; ")}` : ""}`),
+          ...(Number.isFinite(nextT) ? askAgain(nextT) : { until: new Date(nextBj0020()).toISOString() }),
+          signIn: "kept",
         }
       }
-      if (!hardFailed && notes.length) {
+
+      if (campaigns.some((c) => (at(c.startAt) ?? 0) > now)) {
+        const next = Math.min(...campaigns.flatMap((c) => [at(c.startAt), nextOpens(c)].filter((t) => typeof t === "number")).filter((t) => t > now), nextBj10() + OPEN_ROOM_MS)
+        return {
+          outcome: "failed",
+          message: clipMsg(`campaigns: 今日活动尚未开放${notes.length ? `（${notes.join("; ")}）` : ""}`),
+          ...askAgain(Number.isFinite(next) && next > now ? next - OPEN_ROOM_MS : nextBj10()),
+          signIn: "kept",
+        }
+      }
+
+      // Truly nothing claimable now: free plan gets an explicit ineligible answer
+      // held until next Beijing 00:20 (never 30-minute retries).
+      if (unread instanceof RuntimeMissing && claimable.length === 0 && !campaigns.length) {
+        return { outcome: "ineligible", message: clipMsg(`本机无 ${site.name} 客户端设备身份，无法领取活动（可手动在客户端签到）${unread.message ? "：" + unread.message : ""}`), until: new Date(nextBj0020()).toISOString(), signIn: "kept" }
+      }
+      if (unread && !campaigns.length && !hardFailed) {
+        return { outcome: "failed", message: clipMsg(unread.message), until: new Date(Date.now() + 3600_000).toISOString(), signIn: "kept" }
+      }
+      if (await onFreePlan(getAuth, cred)) {
         return {
           outcome: "ineligible",
-          message: clipMsg(`Qoder check-in: nothing claimable today (${notes.join("; ")})`),
-          until: new Date(nextBj10()).toISOString(),
+          message: freeNoCredits(site) + (notes.length ? clipMsg(`（其余活动：${notes.join("; ")}）`) : ""),
+          until: new Date(nextBj0020()).toISOString(),
+          signIn: "kept",
         }
       }
-      return { outcome: "failed", message: clipMsg(`claim: ${notes.join("; ") || "unknown answer"}`), until: new Date(nextBj10()).toISOString() }
+      if (!hardFailed) {
+        return {
+          outcome: "ineligible",
+          message: clipMsg(`当前暂无可领取活动（免费计划每日 credits 仅限试用/付费会员，或活动未开放）${notes.length ? `：${notes.join("; ")}` : ""}`),
+          until: new Date(nextBj0020()).toISOString(),
+          signIn: "kept",
+        }
+      }
+      return {
+        outcome: "failed",
+        message: clipMsg(`claim: ${notes.join("; ") || "unknown answer"}`),
+        until: new Date(Date.now() + 3600_000).toISOString(),
+        signIn: "kept",
+      }
     } catch (e) {
-      // no Qoder on this machine: an answer for the day, not a failure
-      // magpie would ask again every 30 minutes (plugins#304); on a free
-      // account, installing Qoder wouldn't bring them either (plugins#1926)
-      if (e instanceof RuntimeMissing) return unclaimed(getAuth, cred, "ineligible", clipMsg(e.message))
-      return { outcome: "failed", message: clipMsg(e?.message ?? String(e)), ...(e?.expired ? { signIn: "expired" } : {}) }
+      // no Qoder on this machine: a day-scoped answer, not a failure magpie would retry every 30 minutes
+      if (e instanceof RuntimeMissing) {
+        const msg = await unclaimed(getAuth, cred, "ineligible", clipMsg(e.message)).catch(() => ({ outcome: "ineligible", message: clipMsg(e.message) }))
+        return { ...msg, signIn: msg.outcome === "failed" ? "kept" : "kept", until: msg.outcome === "failed" ? new Date(Date.now() + 3600_000).toISOString() : new Date(nextBj0020()).toISOString() }
+      }
+      return {
+        outcome: "failed",
+        message: clipMsg(e?.message ?? String(e)),
+        signIn: e?.expired ? "expired" : "kept",
+        until: new Date(e?.expired ? nextBj0020() : Date.now() + 3600_000).toISOString(),
+      }
+    }
+  }
+
+  // QwenWork (公有云个人基础版) has no /sash campaigns endpoint: the vendor credits
+  // personal daily/monthly basic credits into wallets.daily_credits / monthly_credits
+  // and account-context.quota automatically. Adapted (read-only + optional single
+  // notice confirmation) from magpie-plugin-qwenwork-affiliate's handleCheckin, using
+  // THIS package's own fresh()/deviceToken() renewal and clientHeaders auth path.
+  const qwMemoryState = new Map()
+  const qwStateKey = (cred) => String(cred?.uid || cred?.accountId || cred?.email || "acct")
+  const qwCheckin = async (getAuth) => {
+    const nextMorning = new Date(nextBj0020()).toISOString()
+    try {
+      let cred = await fresh(getAuth)
+      let token = cred.deviceToken || cred.access
+      const s = siteOf(site, cred)
+      const baseUrl = `${s.openapi}`
+      const headersFor = (t) => ({ Accept: "application/json", ...(s.clientHeaders?.() ?? {}), Authorization: `Bearer ${t}` })
+      const getJson = async (path, t) => {
+        const res = await fetch(`${baseUrl}${path}`, { method: "GET", headers: headersFor(t), signal: AbortSignal.timeout(20_000) })
+        const text = await res.text().catch(() => "")
+        let j = null
+        try { j = JSON.parse(text) } catch {}
+        return { status: res.status, ok: res.ok, j, text, retryAfter: res.headers.get("retry-after") || "" }
+      }
+      const sKey = qwStateKey(cred)
+      const memSt = qwMemoryState.get(sKey) || {}
+      let ctx = await getJson(site.usagePath || "/api/v1/adapter/user/account-context?include=user,plan,quota", token)
+      if ((ctx.status === 401 || ctx.status === 403) && cred.deviceToken) {
+        try {
+          const rotated = await deviceToken(getAuth, cred.deviceToken)
+          cred = latest(await getAuth())
+          token = rotated || cred.deviceToken || cred.access
+          ctx = await getJson(site.usagePath || "/api/v1/adapter/user/account-context?include=user,plan,quota", token)
+        } catch (e) {
+          return { outcome: "failed", message: clipMsg(`QwenWork 凭证轮换失败：${e?.message || e}`), until: new Date(Date.now() + 3600_000).toISOString(), signIn: e?.expired ? "expired" : "kept" }
+        }
+      }
+      if (ctx.status === 401) return { outcome: "failed", message: "QwenWork 登录凭证被上游拒绝（401），请重新登录", until: nextMorning, signIn: "expired" }
+      if (ctx.status === 429) {
+        const ra = Number(ctx.retryAfter) || 0
+        const untilMs = Date.now() + Math.max(3600_000, ra * 1000)
+        return { outcome: "failed", message: "QwenWork 预查额度触发限流（429），至少 1 小时后重试", until: new Date(untilMs).toISOString(), signIn: "kept" }
+      }
+      if (ctx.status !== 200) return { outcome: "failed", message: `QwenWork 预查账号状态 HTTP ${ctx.status}`, until: nextMorning, signIn: "kept" }
+
+      const ctxData = unwrap(ctx.j)
+      const user = ctxData.user || {}
+      const plan = ctxData.plan || {}
+      const isBiz = (user.is_biz === true || user.isBiz === true) && plan.is_personal_version !== true
+      if (isBiz) {
+        return {
+          outcome: "ineligible",
+          message: clipMsg("当前为千问办公企业/组织身份，个人基础版积分仅对个人身份发放（无需签到）"),
+          until: nextMorning,
+          signIn: "kept",
+        }
+      }
+
+      const wPath = site.walletsPath || "/api/v1/adapter/user/wallets"
+      let wR = await getJson(wPath, token)
+      if (wR.status === 429) {
+        const ra = Number(wR.retryAfter) || 0
+        return { outcome: "failed", message: "QwenWork 查询钱包触发限流（429）", until: new Date(Date.now() + Math.max(3600_000, ra * 1000)).toISOString(), signIn: "kept" }
+      }
+      const todayBj = businessDayBeijing(Date.now())
+      if (memSt.confirmedDay === todayBj && memSt.until && Date.parse(memSt.until) > Date.now()) {
+        return {
+          outcome: "done",
+          message: clipMsg(`今日个人基础版积分已确认生效${memSt.detail ? `（${memSt.detail}）` : ""}`),
+          until: memSt.until,
+          signIn: "kept",
+        }
+      }
+
+      const w = wR.ok ? unwrap(wR.j) : {}
+      const balOf = (obj) => finite(obj?.total_balance ?? obj?.totalBalance)
+      const dailyBal = balOf(w.daily_credits)
+      const monthlyBal = balOf(w.monthly_credits)
+      const qRemaining = finite(ctxData.quota?.remaining)
+
+      // Optional idempotent confirmation of the client's daily-credit notice button
+      // (at most once per Beijing day per account in this process; 404 simply means
+      // credits are auto-credited server-side on this gateway).
+      let claimNote = ""
+      let claimedCredit = 0
+      let didClaimNow = false
+      if (memSt.lastClaimProbeDay !== todayBj) {
+        qwMemoryState.set(sKey, { ...memSt, lastClaimProbeDay: todayBj })
+        try {
+          const res = await fetch(`${baseUrl}/api/v1/adapter/user/daily-credit-notice/claim`, {
+            method: "POST",
+            headers: { ...headersFor(token), "Content-Type": "application/json" },
+            signal: AbortSignal.timeout(12_000),
+          })
+          const ct = await res.text().catch(() => "")
+          let cj = null
+          try { cj = JSON.parse(ct) } catch {}
+          if (res.status === 429) {
+            const ra = Number(res.headers.get("retry-after")) || 0
+            return { outcome: "failed", message: "QwenWork 积分确认接口限流（429）", until: new Date(Date.now() + Math.max(3600_000, ra * 1000)).toISOString(), signIn: "kept" }
+          }
+          if (res.status === 404) claimNote = "积分由服务端自动发放"
+          else if (res.status === 401) claimNote = "确认接口提示凭证需刷新，已按只读钱包核实"
+          else if (res.ok && cj && (cj.code === "ok" || cj.success !== false)) {
+            const d = cj.data || cj.result || cj || {}
+            const amt = Number(d.credits ?? d.credit ?? d.amount ?? d.reward ?? d.daily_credit)
+            if (Number.isFinite(amt) && amt > 0) {
+              claimedCredit = amt
+              didClaimNow = true
+              claimNote = `确认领取 +${amt} credits`
+            } else claimNote = "确认接口返回成功"
+          } else if (/already|已领|重复|already_claimed/i.test(ct)) claimNote = "今日已确认过"
+          else claimNote = `确认端点 HTTP ${res.status}，以钱包实际余额为准`
+        } catch (e) {
+          claimNote = `确认接口网络异常(${String(e?.message || e).slice(0, 40)})`
+        }
+      }
+
+      // Read-back after any confirmation
+      if (didClaimNow || claimNote) wR = await getJson(wPath, token).catch(() => wR)
+      const aw = wR.ok ? unwrap(wR.j) : w
+      const afterDaily = balOf(aw.daily_credits) ?? dailyBal
+      const afterMonthly = balOf(aw.monthly_credits) ?? monthlyBal
+      const parts = []
+      if (afterDaily !== undefined) parts.push(`每日积分 ${afterDaily}`)
+      if (afterMonthly !== undefined) parts.push(`月度积分 ${afterMonthly}`)
+      if (qRemaining !== undefined) parts.push(`剩余额度 ${qRemaining}`)
+      if (claimNote) parts.push(claimNote)
+      const detail = parts.join(" · ")
+      qwMemoryState.set(sKey, { confirmedDay: todayBj, detail, until: nextMorning })
+
+      if (didClaimNow) return { outcome: "claimed", credit: claimedCredit, message: clipMsg(`QwenWork 确认领取成功：${detail}`), until: nextMorning, signIn: "kept" }
+      if (afterDaily !== undefined || afterMonthly !== undefined || qRemaining !== undefined) {
+        const hasCredit = (afterDaily ?? 0) > 0 || (afterMonthly ?? 0) > 0 || (qRemaining ?? 0) > 0
+        return {
+          outcome: "done",
+          message: clipMsg(`个人基础版积分已由服务端发放并确认${hasCredit ? "" : "（当前余额已用尽，次日刷新）"}：${detail}`),
+          until: nextMorning,
+          signIn: "kept",
+        }
+      }
+      return { outcome: "done", message: clipMsg("已完成 QwenWork 个人身份额度确认（账号状态正常）"), until: nextMorning, signIn: "kept" }
+    } catch (e) {
+      return { outcome: "failed", message: clipMsg(`QwenWork 签到确认异常：${e?.message || e}`), until: new Date(Date.now() + 3600_000).toISOString(), signIn: e?.expired ? "expired" : "kept" }
     }
   }
 
   const checkinSafe = async (getAuth) => {
+    const ensure = (r) => {
+      const out = { ...(r || {}), signIn: r?.signIn || "kept" }
+      if (out.outcome === "inactive") {
+        // Qoder / Qoder CN are in the host's 30-minute recheck list: an inactive
+        // answer is re-asked every 30 minutes unless held or after noon, so give
+        // it an explicit until as well.
+        out.until = out.until || new Date(nextBj0020()).toISOString()
+      } else if (!out.until) {
+        out.until = new Date(Date.now() + (out.outcome === "failed" ? 3600_000 : 0)).toISOString()
+        if (out.outcome !== "failed") out.until = new Date(nextBj0020()).toISOString()
+      }
+      if (out.message) out.message = clipMsg(out.message)
+      return out
+    }
     try {
-      const r = await checkin(getAuth)
-      return { ...r, ...(r?.message ? { message: clipMsg(r.message) } : {}) }
+      return ensure(await checkin(getAuth))
     } catch (e) {
-      return { outcome: "failed", message: clipMsg(e?.message ?? String(e)) }
+      return { outcome: "failed", message: clipMsg(e?.message ?? String(e)), until: new Date(Date.now() + 3600_000).toISOString(), signIn: e?.expired ? "expired" : "kept" }
     }
   }
 
@@ -5361,10 +5620,16 @@ const makePlugin = (site) => async (input) => {
           const spent = await creditsSpent(getAuth)
           if (spent) {
             rememberModels(cred, ms)
+            // Free / exhausted credits only come back on the vendor's daily
+            // refresh (10:00 Beijing for Qoder's campaign day): tell magpie's
+            // limit notice how long to rest the account rather than letting it
+            // re-probe a 0/0-credit model every 30 minutes.
+            const retryAfter = Math.max(60, Math.ceil((nextBj10() - Date.now()) / 1000))
             return errorResponse({
               status: 429,
               message: `usage limit reached: the account's credits are used up (${spent}), and Qoder lists "${chat.model}" off for it until they refresh`,
               signIn: "",
+              retryAfter,
             })
           }
         }
@@ -5847,9 +6112,9 @@ const makePlugin = (site) => async (input) => {
         }
       },
       // the daily check-in reads the vendor's desktop device identity and
-      // posts it to the campaign endpoint: a site without one (QwenWork)
-      // sets checkin: false and gets none
-      ...(site.checkin === false ? {} : { checkin: checkinSafe }),
+      // posts it to the campaign endpoint. QwenWork public cloud uses the
+      // wallets/account-context confirmation check-in instead.
+      ...(site.checkin === "wallets" ? { checkin: qwCheckin } : site.checkin === false ? {} : { checkin: checkinSafe }),
     },
     async config(config) {
       config.provider ??= {}
