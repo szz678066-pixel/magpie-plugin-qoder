@@ -3,10 +3,10 @@
   "version": "1.0.0",
   "description": "Qoder and QwenWork (千问办公) subscriptions in OpenCode and magpie: qoder.com, qoder.cn, gateway.qwenwork.cn, qwenwork.ai (QwenWork Intl) and the enterprise flagship, VPC and dedicated domains",
   "type": "module",
-  "main": "./opencode.mjs",
+  "main": "./chrome-entry.mjs",
   "exports": {
-    ".": "./opencode.mjs",
-    "./server": "./index.mjs"
+    ".": "./chrome-entry.mjs",
+    "./server": "./chrome-entry.mjs"
   },
   "files": [
     "index.mjs",
