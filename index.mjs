@@ -1423,6 +1423,21 @@ async function fetchListing(site, cred) {
   return JSON.parse(text)
 }
 
+function qoderWithStaticRates(models, siteId, markFb) {
+  const out = {};
+  const qwRates = (siteId === "qwenwork" || siteId === "qwenwork-enterprise")
+    ? Object.fromEntries(QWENWORK_MODELS.filter((m) => Number(m.rate) > 0).map((m) => [m.id, m.rate]))
+    : {};
+  for (const [k, v] of Object.entries(models || {})) {
+    if (!v || typeof v !== "object") { out[k] = v; continue; }
+    const m = { ...v, id: v.id || k };
+    if (!(Number(m.rate) > 0) && qwRates[k]) m.rate = qwRates[k];
+    out[k] = m;
+  }
+  if (markFb) Object.defineProperty(out, Symbol.for("magpie.fellBack"), { value: true, configurable: true });
+  return out;
+}
+
 function configModel(m) {
   const images = !!m.images
   return {
@@ -6145,7 +6160,7 @@ const makePlugin = (site) => async (input) => {
     provider: {
       id: ID,
       async models(provider, { auth } = {}) {
-        if (auth?.type !== "oauth") return provider.models
+        if (auth?.type !== "oauth") return qoderWithStaticRates(provider.models, site.id, false)
         let cred = auth
         let ms
         let fellBack = false
@@ -6184,7 +6199,7 @@ const makePlugin = (site) => async (input) => {
           // Keep this sign-in's last good catalog through an outage. The
           // personal defaults may share labels but none of its keys.
           ms = site.enterpriseModels && listings.get(listingKey(cred))
-          if (!ms) return provider.models
+          if (!ms) return qoderWithStaticRates(provider.models, site.id, true)
           fellBack = true
         }
         const s = siteOf(site, cred)
@@ -6199,7 +6214,7 @@ const makePlugin = (site) => async (input) => {
             )
             return out
           }
-          return provider.models
+          return qoderWithStaticRates(provider.models, site.id, true)
         }
         const out = Object.fromEntries(
           ms.map((m) => [m.key, runtimeModel(s, { id: m.key, name: m.name, context: m.context, images: m.images, efforts: m.thinks ? m.efforts : [], free: m.free, rate: m.rate, rateWas: m.rateWas })]),
