@@ -1166,16 +1166,16 @@ const MODELS = [
   { id: "ultimate", name: "Ultimate", context: 1_000_000, efforts: EFF5 },
   { id: "fast", name: "Fast", context: 1_000_000 },
   { id: "performance", name: "Performance", context: 1_000_000, efforts: EFF5 },
-  { id: "efficient", name: "Efficient", context: 200_000 },
-  { id: "smodel", name: "Sonus", context: 180_000, efforts: EFF5 },
-  { id: "cmodel", name: "Cantus", context: 180_000, efforts: EFF5 },
-  { id: "qmodel_38max", name: "Qwen3.8-Max", context: 180_000, efforts: ["low", "medium", "xhigh"] },
-  { id: "qfmodel", name: "Qwen3.8-Flash", context: 180_000, efforts: ["low", "medium", "xhigh"] },
+  { id: "efficient", name: "Efficient", context: 1_000_000 },
+  { id: "smodel", name: "Sonus", context: 1_000_000, efforts: EFF5 },
+  { id: "cmodel", name: "Cantus", context: 1_000_000, efforts: EFF5 },
+  { id: "qmodel_38max", name: "Qwen3.8-Max", context: 1_000_000, efforts: ["low", "medium", "xhigh"] },
+  { id: "qfmodel", name: "Qwen3.8-Flash", context: 1_000_000, efforts: ["low", "medium", "xhigh"] },
   { id: "qmodel_latest", name: "Qwen4-Max", context: 1_000_000 },
   { id: "qmodel", name: "Qwen3.7-Plus", context: 1_000_000 },
-  { id: "kmodel_latest", name: "Kimi-K3", context: 180_000, efforts: ["low", "high", "max"] },
+  { id: "kmodel_latest", name: "Kimi-K3", context: 1_000_000, efforts: ["low", "high", "max"] },
   { id: "kmodel", name: "Kimi-K2.8-Preview", efforts: ["low", "high", "max"] },
-  { id: "gmodel", name: "GLM-5.3", context: 180_000, efforts: ["low", "high", "max"] },
+  { id: "gmodel", name: "GLM-5.3", context: 1_000_000, efforts: ["low", "high", "max"] },
   { id: "gfmodel", name: "GLM-5.3-Flash", context: 1_000_000, efforts: ["high", "max"] },
   { id: "dmodel", name: "DeepSeek-V4-Pro", context: 1_000_000, efforts: ["high", "max"] },
   { id: "dfmodel", name: "DeepSeek-Flash", context: 1_000_000, efforts: ["low", "high", "max"] },
@@ -1444,7 +1444,7 @@ function configModel(m) {
     name: m.name,
     ...(m.rate !== undefined ? { rate: m.rate } : {}),
     ...(m.rateWas ? { rateWas: m.rateWas } : {}),
-    limit: { context: m.context ?? 0, output: 0 },
+    limit: { context: Number(m.context) > 0 ? Number(m.context) : 1000000, output: Number(m.output) || 0 },
     // Said either way, image or no image. A kind left out is not "text only"
     // to magpie: it is "the vendor didn't say", and magpie then falls back to
     // models.dev's vote by bare model id — where a same-named model of
@@ -1470,7 +1470,7 @@ function runtimeModel(site, m) {
     headers: {},
     options: {},
     cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
-    limit: { context: m.context ?? 0, output: 0 },
+    limit: { context: Number(m.context) > 0 ? Number(m.context) : 1000000, output: Number(m.output) || 0 },
     capabilities: {
       temperature: true,
       reasoning: !!m.efforts?.length,
@@ -4225,9 +4225,9 @@ function packageTitle(b) {
 // flagship falls back to: it serves the same scene but deploys no catalog
 // service (/algo/api/v2/model/list answers 503 there, signed and verified).
 const QWENWORK_MODELS = [
-  { id: "flash", name: "标准" },
-  { id: "pro", name: "高级" },
-  { id: "qwen3.8-max-preview", name: "Qwen3.8-Max" },
+  { id: "flash", name: "标准", context: 1_000_000 },
+  { id: "pro", name: "高级", context: 1_000_000 },
+  { id: "qwen3.8-max-preview", name: "Qwen3.8-Max", context: 1_000_000 },
 ]
 // Verified price_factor from gateway.qwenwork.cn /algo/api/v2/model/list (qwork scene).
 // Note: QwenWork draws from plan credits; price_factor is the per-model rate Qoder's client shows.
@@ -4239,9 +4239,9 @@ const QWORK_FALLBACK_LISTING = {
   // is_vl / is_reasoning / max_input_tokens are copied from the public
   // cloud's list, not checked against a flagship's own models
   qwork: [
-    { key: "flash", display_name: "标准", is_vl: false, is_reasoning: false, max_input_tokens: 131072 },
-    { key: "pro", display_name: "高级", is_vl: false, is_reasoning: false, max_input_tokens: 131072 },
-    { key: "qwen3.8-max-preview", display_name: "Qwen3.8-Max", is_vl: false, is_reasoning: false, max_input_tokens: 131072 },
+    { key: "flash", display_name: "标准", is_vl: false, is_reasoning: false, max_input_tokens: 1000000 },
+    { key: "pro", display_name: "高级", is_vl: false, is_reasoning: false, max_input_tokens: 1000000 },
+    { key: "qwen3.8-max-preview", display_name: "Qwen3.8-Max", is_vl: false, is_reasoning: false, max_input_tokens: 1000000 },
   ],
 }
 // The international site's catalog is three tiers and nothing else: the
